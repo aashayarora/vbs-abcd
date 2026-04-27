@@ -1,4 +1,5 @@
 import logging
+import csv
 from argparse import ArgumentParser
 from pathlib import Path
 
@@ -53,15 +54,46 @@ def _concat_sig_bkg(sig_data, bkg_data):
 
 def _write_csv_numpy(data, output_csv):
     columns = list(data.keys())
-    matrix = np.column_stack([np.asarray(data[col]) for col in columns])
-    np.savetxt(
-        output_csv,
-        matrix,
-        delimiter=",",
-        header=",".join(columns),
-        comments="",
-        fmt="%.10g",
-    )
+    arrays = [np.asarray(data[col]) for col in columns]
+
+    if not arrays:
+        Path(output_csv).write_text("\n", encoding="utf-8")
+        return
+
+    lengths = {arr.shape[0] for arr in arrays}
+    if len(lengths) != 1:
+        raise ValueError(f"All output columns must have the same length, got lengths={sorted(lengths)}")
+
+    all_numeric = all(np.issubdtype(arr.dtype, np.number) for arr in arrays)
+    if all_numeric:
+        matrix = np.column_stack(arrays)
+        np.savetxt(
+            output_csv,
+            matrix,
+            delimiter=",",
+            header=",".join(columns),
+            comments="",
+            fmt="%.10g",
+        )
+        return
+
+    def _format_cell(val):
+        if isinstance(val, (np.floating, float)):
+            return f"{float(val):.10g}"
+        if isinstance(val, (np.integer, int)):
+            return str(int(val))
+        if isinstance(val, (np.bool_, bool)):
+            return str(int(val))
+        if isinstance(val, bytes):
+            return val.decode("utf-8")
+        return str(val)
+
+    output_path = Path(output_csv)
+    with output_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(columns)
+        for row in zip(*arrays):
+            writer.writerow([_format_cell(v) for v in row])
 
 
 def _resolve_flavor(cli_flavor, cfg):
@@ -71,8 +103,8 @@ def _resolve_flavor(cli_flavor, cfg):
     return flavor
 
 
-def _latest_version_dir(output_dir: Path) -> Path:
-    logs_dir = output_dir / "lightning_logs"
+def _latest_version_dir(output_dir: Path, flavor) -> Path:
+    logs_dir = output_dir / flavor
     version_dirs = [p for p in logs_dir.glob("version_*") if p.is_dir()]
     if not version_dirs:
         raise FileNotFoundError(f"No version_* directories found under {logs_dir}")
@@ -87,14 +119,21 @@ def _latest_version_dir(output_dir: Path) -> Path:
     return sorted(version_dirs, key=_version_key)[-1]
 
 
-def _latest_checkpoint_from_config(cfg) -> Path:
+def _latest_checkpoint_from_config(cfg, flavor) -> Path:
     output_dir = Path(cfg.get("output", "simple_abcdisco_output"))
-    version_dir = _latest_version_dir(output_dir)
+    version_dir = _latest_version_dir(output_dir, flavor=flavor)
     ckpt_dir = version_dir / "checkpoints"
     ckpts = [p for p in ckpt_dir.glob("*.ckpt") if p.is_file()]
     if not ckpts:
         raise FileNotFoundError(f"No .ckpt files found under {ckpt_dir}")
     return sorted(ckpts, key=lambda p: p.stat().st_mtime)[-1]
+
+
+def _inference_output_dir_from_checkpoint(checkpoint_path: Path) -> Path:
+    # Typical layout: .../lightning_logs/version_x/checkpoints/<file>.ckpt
+    if checkpoint_path.parent.name == "checkpoints":
+        return checkpoint_path.parent.parent
+    return checkpoint_path.parent
 
 
 def _build_model_from_config(cfg, flavor, input_size, checkpoint_path, device):
@@ -104,9 +143,6 @@ def _build_model_from_config(cfg, flavor, input_size, checkpoint_path, device):
         learning_rate=cfg.get("learning_rate", 1e-3),
         bce_weight=cfg.get("bce_weight", 1.0),
         disco_lambda=cfg.get("disco_lambda", 0.0),
-        closure_lambda=cfg.get("closure_lambda", 0.0),
-        closure_n_events_min=cfg.get("closure_n_events_min", 10),
-        closure_symmetrize=cfg.get("closure_symmetrize", True),
         flavor=flavor,
         use_batchnorm=cfg.get("use_batchnorm", True),
         dropout=cfg.get("dropout", 0.0),
@@ -239,7 +275,7 @@ def main():
 
     cfg = load_config(args.config)
     flavor = _resolve_flavor(args.flavor, cfg)
-    checkpoint_path = Path(args.checkpoint) if args.checkpoint else _latest_checkpoint_from_config(cfg)
+    checkpoint_path = Path(args.checkpoint) if args.checkpoint else _latest_checkpoint_from_config(cfg, flavor=flavor)
     logging.info("Using checkpoint: %s", checkpoint_path)
 
     training_features, feature_transforms = parse_training_features(cfg["training_features"])
@@ -317,7 +353,7 @@ def main():
         full_inference_data["dnn_0_score"] = score_0
         full_inference_data["dnn_1_score"] = score_1
 
-    default_out = Path(cfg.get("output", "simple_abcdisco_output")) / f"predictions_{flavor}.csv"
+    default_out = _inference_output_dir_from_checkpoint(checkpoint_path) / f"predictions_{flavor}.csv"
     output_csv = Path(args.output_csv) if args.output_csv else default_out
     output_csv.parent.mkdir(parents=True, exist_ok=True)
 
