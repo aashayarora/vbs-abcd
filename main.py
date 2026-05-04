@@ -2,6 +2,9 @@ import glob
 import logging
 import os
 import re
+import sys
+import csv
+import yaml
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from argparse import ArgumentParser
 from pathlib import Path
@@ -9,13 +12,15 @@ from pathlib import Path
 import numpy as np
 import torch
 import uproot
-import yaml
+import awkward as ak
+import matplotlib.pyplot as plt
+from sklearn.metrics import auc, roc_curve
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import MinMaxScaler
 from tqdm import tqdm
 
 from pytorch_lightning import Trainer
-from pytorch_lightning.callbacks import ModelCheckpoint
+from pytorch_lightning.callbacks import EarlyStopping, LearningRateMonitor, ModelCheckpoint
 from pytorch_lightning.loggers import TensorBoardLogger
 
 from dataloader import get_dataloader
@@ -130,7 +135,7 @@ def apply_derived_vars(data, derived_vars_cfg):
 
     return out
 
-def _read_root_frame(path, branches, dataset_idx):
+def _read_root_frame(path, branches, dataset_idx, sample_idx):
     with uproot.open(path) as root_file:
         arrays = root_file["Events"].arrays(branches, library="np")
 
@@ -156,10 +161,14 @@ def _read_root_frame(path, branches, dataset_idx):
         columns[branch] = clean_values
 
     if n_events is None or n_events == 0:
-        return {"dataset_idx": np.array([], dtype=np.int32)}
+        return {
+            "dataset_idx": np.array([], dtype=np.int32),
+            "sample_idx": np.array([], dtype=np.int32),
+        }
 
     trimmed = {name: np.asarray(vals)[:n_events] for name, vals in columns.items()}
     trimmed["dataset_idx"] = np.full(n_events, dataset_idx, dtype=np.int32)
+    trimmed["sample_idx"] = np.full(n_events, sample_idx, dtype=np.int32)
     return trimmed
 
 
@@ -210,22 +219,33 @@ def _safe_minmax_scale(values, valid_mask):
 def load_data(paths, features, extra_vars, num_workers=1):
     branches = list(dict.fromkeys(features + extra_vars))
 
-    indexed_paths = list(enumerate(paths))
+    sample_names = []
+    for path in paths:
+        p = Path(path)
+        parent = p.parent.name
+        grandparent = p.parent.parent.name if p.parent.parent is not None else ""
+        sample_names.append(grandparent if parent.isdigit() and grandparent else parent)
+
+    sample_name_to_idx = {name: idx for idx, name in enumerate(sorted(set(sample_names)))}
+    indexed_paths = [
+        (dataset_idx, path, sample_name_to_idx[sample_name])
+        for dataset_idx, (path, sample_name) in enumerate(zip(paths, sample_names))
+    ]
     chunks = [None] * len(indexed_paths)
 
     if num_workers > 1 and len(indexed_paths) > 1:
         max_workers = min(num_workers, len(indexed_paths))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = {
-                pool.submit(_read_root_frame, path, branches, idx): idx
-                for idx, path in indexed_paths
+                pool.submit(_read_root_frame, path, branches, dataset_idx, sample_idx): dataset_idx
+                for dataset_idx, path, sample_idx in indexed_paths
             }
             for future in tqdm(as_completed(futures), total=len(futures), desc="Loading ROOT files"):
-                idx = futures[future]
-                chunks[idx] = future.result()
+                dataset_idx = futures[future]
+                chunks[dataset_idx] = future.result()
     else:
-        for idx, path in tqdm(indexed_paths, total=len(indexed_paths), desc="Loading ROOT files"):
-            chunks[idx] = _read_root_frame(path, branches, idx)
+        for dataset_idx, path, sample_idx in tqdm(indexed_paths, total=len(indexed_paths), desc="Loading ROOT files"):
+            chunks[dataset_idx] = _read_root_frame(path, branches, dataset_idx, sample_idx)
 
     chunks = [chunk for chunk in chunks if chunk is not None]
 
@@ -287,14 +307,20 @@ def normalize_class_weights(sig_data, bkg_data):
 
 def make_dataloaders(data, training_features, constraint_var, batch_size):
     labels_str = np.asarray(data["label"]).astype(np.int32).astype(str)
-    dataset_str = np.asarray(data["dataset_idx"]).astype(np.int64).astype(str)
-    stratify_key = np.char.add(np.char.add(labels_str, "_"), dataset_str)
+    stratify_col = "sample_idx" if "sample_idx" in data else "dataset_idx"
+    sample_str = np.asarray(data[stratify_col]).astype(np.int64).astype(str)
+    stratify_key = np.char.add(np.char.add(labels_str, "_"), sample_str)
+    logging.info("Using stratification column '%s' for train/val split", stratify_col)
 
     unique_keys, unique_counts = np.unique(stratify_key, return_counts=True)
     rare_keys = unique_keys[unique_counts < 2]
     if len(rare_keys) > 0:
         rare_mask = np.isin(stratify_key, rare_keys)
         stratify_key[rare_mask] = np.char.add(labels_str[rare_mask], "_rare")
+        logging.info(
+            "Collapsed %d rare strata (<2 events) into label-level rare bins for stable splitting",
+            len(rare_keys),
+        )
 
     all_indices = np.arange(_data_length(data))
 
@@ -331,11 +357,22 @@ def make_dataloaders(data, training_features, constraint_var, batch_size):
 
     return train_loader, val_loader
 
-def run_training(model, train_loader, val_loader, output_dir, max_epochs, devices=[0], check_val_every_n_epoch=5):
+def run_training(
+    model,
+    train_loader,
+    val_loader,
+    output_dir,
+    max_epochs,
+    flavor,
+    devices=[0],
+    check_val_every_n_epoch=1,
+    early_stopping_patience=20,
+    early_stopping_min_delta=1e-4,
+):
     run_dir = Path(output_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    logger = TensorBoardLogger(save_dir=str(run_dir), name="lightning_logs")
+    logger = TensorBoardLogger(save_dir=str(run_dir), name=flavor)
 
     checkpoint = ModelCheckpoint(
         dirpath=str(Path(logger.log_dir) / "checkpoints"),
@@ -345,6 +382,18 @@ def run_training(model, train_loader, val_loader, output_dir, max_epochs, device
         save_top_k=5,
         save_weights_only=True,
     )
+    lr_monitor = LearningRateMonitor(logging_interval="epoch")
+
+    callbacks = [checkpoint, lr_monitor]
+    if early_stopping_patience is not None and early_stopping_patience > 0:
+        callbacks.append(
+            EarlyStopping(
+                monitor="val_loss",
+                mode="min",
+                patience=early_stopping_patience,
+                min_delta=early_stopping_min_delta,
+            )
+        )
 
     use_gpu = torch.cuda.is_available()
     trainer = Trainer(
@@ -353,17 +402,297 @@ def run_training(model, train_loader, val_loader, output_dir, max_epochs, device
         devices=devices if use_gpu else None,
         logger=logger,
         check_val_every_n_epoch=check_val_every_n_epoch,
-        callbacks=[checkpoint],
+        callbacks=callbacks,
     )
 
     trainer.fit(model, train_dataloaders=train_loader, val_dataloaders=val_loader)
     return trainer
 
 
+def _concat_sig_bkg(sig_data, bkg_data):
+    column_order = list(sig_data.keys())
+    for key in bkg_data.keys():
+        if key not in sig_data:
+            column_order.append(key)
+
+    combined = {}
+    for key in column_order:
+        sig_col = np.asarray(sig_data.get(key, np.array([])))
+        bkg_col = np.asarray(bkg_data.get(key, np.array([])))
+        combined[key] = np.concatenate([sig_col, bkg_col])
+
+    n_sig = _data_length(sig_data)
+    n_bkg = _data_length(bkg_data)
+    combined["label"] = np.concatenate(
+        [
+            np.ones(n_sig, dtype=np.int32),
+            np.zeros(n_bkg, dtype=np.int32),
+        ]
+    )
+    return combined
+
+
+def _write_csv_numpy(data, output_csv):
+    columns = list(data.keys())
+    arrays = [np.asarray(data[col]) for col in columns]
+
+    if not arrays:
+        Path(output_csv).write_text("\n", encoding="utf-8")
+        return
+
+    lengths = {arr.shape[0] for arr in arrays}
+    if len(lengths) != 1:
+        raise ValueError(f"All output columns must have the same length, got lengths={sorted(lengths)}")
+
+    all_numeric = all(np.issubdtype(arr.dtype, np.number) for arr in arrays)
+    if all_numeric:
+        matrix = np.column_stack(arrays)
+        np.savetxt(
+            output_csv,
+            matrix,
+            delimiter=",",
+            header=",".join(columns),
+            comments="",
+            fmt="%.10g",
+        )
+        return
+
+    def _format_cell(val):
+        if isinstance(val, (np.floating, float)):
+            return f"{float(val):.10g}"
+        if isinstance(val, (np.integer, int)):
+            return str(int(val))
+        if isinstance(val, (np.bool_, bool)):
+            return str(int(val))
+        if isinstance(val, bytes):
+            return val.decode("utf-8")
+        return str(val)
+
+    output_path = Path(output_csv)
+    with output_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(columns)
+        for row in zip(*arrays):
+            writer.writerow([_format_cell(v) for v in row])
+
+
+def _latest_version_dir(output_dir: Path, flavor) -> Path:
+    logs_dir = output_dir / flavor
+    version_dirs = [p for p in logs_dir.glob("version_*") if p.is_dir()]
+    if not version_dirs:
+        raise FileNotFoundError(f"No version_* directories found under {logs_dir}")
+
+    def _version_key(path: Path):
+        suffix = path.name.replace("version_", "")
+        try:
+            return (0, int(suffix))
+        except ValueError:
+            return (1, path.stat().st_mtime)
+
+    return sorted(version_dirs, key=_version_key)[-1]
+
+
+def _latest_checkpoint_from_config(cfg, flavor) -> Path:
+    output_dir = Path(cfg.get("output", "simple_abcdisco_output"))
+    version_dir = _latest_version_dir(output_dir, flavor=flavor)
+    ckpt_dir = version_dir / "checkpoints"
+    ckpts = [p for p in ckpt_dir.glob("*.ckpt") if p.is_file()]
+    if not ckpts:
+        raise FileNotFoundError(f"No .ckpt files found under {ckpt_dir}")
+    return sorted(ckpts, key=lambda p: p.stat().st_mtime)[-1]
+
+
+def _inference_output_dir_from_checkpoint(checkpoint_path: Path) -> Path:
+    if checkpoint_path.parent.name == "checkpoints":
+        return checkpoint_path.parent.parent
+    return checkpoint_path.parent
+
+
+def _build_model_from_config(cfg, flavor, input_size, checkpoint_path, device):
+    model = ABCDLightningModule(
+        input_size=input_size,
+        hidden_layers=cfg.get("architecture", [64, 32, 16]),
+        learning_rate=cfg.get("learning_rate", 1e-3),
+        bce_weight=cfg.get("bce_weight", 1.0),
+        disco_lambda=cfg.get("disco_lambda", 0.0),
+        flavor=flavor,
+        use_batchnorm=cfg.get("use_batchnorm", True),
+        dropout=cfg.get("dropout", 0.0),
+    )
+
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    if "state_dict" in checkpoint:
+        model.load_state_dict(checkpoint["state_dict"], strict=True)
+    else:
+        model.load_state_dict(checkpoint, strict=True)
+
+    model.to(device)
+    model.eval()
+    return model
+
+
+def _batched_scores(model, features_tensor, batch_size, flavor, device):
+    scores_0 = []
+    scores_1 = []
+
+    with torch.no_grad():
+        for start in tqdm(range(0, len(features_tensor), batch_size), desc="Inferring events"):
+            batch = features_tensor[start:start + batch_size].to(device)
+            logits = model(batch)
+            if logits.ndim == 1:
+                logits = logits.unsqueeze(-1)
+            probs = torch.sigmoid(logits).detach().cpu().numpy()
+            scores_0.append(probs[:, 0])
+            if flavor == "double":
+                scores_1.append(probs[:, 1])
+
+    out_0 = np.concatenate(scores_0) if scores_0 else np.array([], dtype=np.float32)
+    out_1 = np.concatenate(scores_1) if scores_1 else np.array([], dtype=np.float32)
+    return out_0, out_1
+
+
+def _plot_roc_curves(data, flavor, output_path):
+    labels = np.asarray(data["label"])
+    weights = np.asarray(data["weight"]) if "weight" in data else None
+
+    plt.figure(figsize=(8, 7))
+
+    roc_series = [
+        ("DNN", "dnn_score")
+    ] if flavor == "single" else [
+        ("DNN 0", "dnn_0_score"),
+        ("DNN 1", "dnn_1_score"),
+    ]
+
+    for label_name, score_col in roc_series:
+        fpr, tpr, _ = roc_curve(labels, np.asarray(data[score_col]), sample_weight=weights)
+        roc_auc = auc(fpr, tpr)
+        plt.plot(fpr, tpr, linewidth=2, label=f"{label_name} (AUC={roc_auc:.4f})")
+
+    plt.plot([0, 1], [0, 1], "k--", linewidth=1)
+    plt.xlabel("False Positive Rate")
+    plt.ylabel("True Positive Rate")
+    plt.title(f"ROC Curve ({flavor} flavor)")
+    plt.legend(loc="lower right")
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=200)
+    plt.close()
+
+
+def _plot_score_densities(data, flavor, output_path):
+    score_cols = ["dnn_score"] if flavor == "single" else ["dnn_0_score", "dnn_1_score"]
+    fig, axes = plt.subplots(1, len(score_cols), figsize=(8 * len(score_cols), 6), squeeze=False)
+
+    labels = np.asarray(data["label"])
+    sig_mask = labels == 1
+    bkg_mask = labels == 0
+
+    if "weight" in data:
+        weights = np.asarray(data["weight"])
+        sig_w = weights[sig_mask]
+        bkg_w = weights[bkg_mask]
+    else:
+        sig_w = None
+        bkg_w = None
+
+    for idx, col in enumerate(score_cols):
+        ax = axes[0, idx]
+        values = np.asarray(data[col])
+        ax.hist(
+            values[sig_mask],
+            bins=50,
+            range=(0, 1),
+            weights=sig_w,
+            density=True,
+            histtype="step",
+            linewidth=2,
+            label="Signal",
+            color="tab:red",
+        )
+        ax.hist(
+            values[bkg_mask],
+            bins=50,
+            range=(0, 1),
+            weights=bkg_w,
+            density=True,
+            histtype="step",
+            linewidth=2,
+            label="Background",
+            color="tab:blue",
+        )
+        ax.set_xlabel(col)
+        ax.set_ylabel("Density")
+        ax.set_title(f"Score density: {col}")
+        ax.legend(loc="best")
+
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=200)
+    plt.close()
+
+
+def run_inference(args, cfg, flavor, sig_data, bkg_data, training_features, feature_transforms, constraint_var, derived_vars_cfg):
+    logging.info("Starting inference steps...")
+    checkpoint_path = Path(args.checkpoint) if args.checkpoint else _latest_checkpoint_from_config(cfg, flavor=flavor)
+    logging.info("Using checkpoint: %s", checkpoint_path)
+
+    full_inference_data = _concat_sig_bkg(sig_data, bkg_data)
+    full_inference_data = apply_derived_vars(full_inference_data, derived_vars_cfg)
+
+    logging.info("Preprocessing inference features...")
+    processed = preprocess_data(
+        full_inference_data,
+        training_features=training_features,
+        feature_transforms=feature_transforms,
+        constraint_var=constraint_var,
+    )
+
+    feature_matrix = np.column_stack([processed[f] for f in training_features]).astype(np.float32, copy=False)
+    features_tensor = torch.from_numpy(feature_matrix)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = _build_model_from_config(
+        cfg=cfg,
+        flavor=flavor,
+        input_size=len(training_features),
+        checkpoint_path=checkpoint_path,
+        device=device,
+    )
+
+    score_0, score_1 = _batched_scores(model, features_tensor, cfg.get("batch_size", 8192), flavor, device)
+
+    if flavor == "single":
+        full_inference_data["dnn_score"] = score_0
+    else:
+        full_inference_data["dnn_0_score"] = score_0
+        full_inference_data["dnn_1_score"] = score_1
+
+    default_out = _inference_output_dir_from_checkpoint(checkpoint_path) / f"predictions_{flavor}.csv"
+    output_csv = Path(args.output_csv) if args.output_csv else default_out
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+
+    logging.info("Writing inference CSV to %s", output_csv)
+    _write_csv_numpy(full_inference_data, output_csv)
+    logging.info("Done. Wrote %d rows.", _data_length(full_inference_data))
+
+    roc_path = output_csv.with_name(f"{output_csv.stem}_roc.png")
+    density_path = output_csv.with_name(f"{output_csv.stem}_score_density.png")
+    _plot_roc_curves(full_inference_data, flavor=flavor, output_path=roc_path)
+    _plot_score_densities(full_inference_data, flavor=flavor, output_path=density_path)
+    logging.info("Saved ROC plot to %s", roc_path)
+    logging.info("Saved score density plot to %s", density_path)
+
+
 def main():
     parser = ArgumentParser()
     parser.add_argument("--config", required=True, help="Path to YAML config")
     parser.add_argument("--flavor", choices=["single", "double"], default=None, help="Training flavor: single (one output) or double (two outputs)",)
+    parser.add_argument("--infer", action="store_true", help="Skip training and run inference only")
+    parser.add_argument(
+        "--checkpoint",
+        default=None,
+        help="Path to model checkpoint (.ckpt) for inference. If omitted, auto-picks newest checkpoint.",
+    )
+    parser.add_argument("--output-csv", default=None, help="Output CSV path")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -435,6 +764,11 @@ def main():
 
     sig_data["label"] = np.ones(_data_length(sig_data), dtype=np.float32)
     bkg_data["label"] = np.zeros(_data_length(bkg_data), dtype=np.float32)
+    
+    # Keep copies of the original data (with raw weights and features) for inference
+    raw_sig_data = {k: np.copy(v) for k, v in sig_data.items()}
+    raw_bkg_data = {k: np.copy(v) for k, v in bkg_data.items()}
+
     sig_data, bkg_data = normalize_class_weights(sig_data, bkg_data)
 
     logging.info("Preprocessing data...")
@@ -445,6 +779,11 @@ def main():
     }
     data = apply_derived_vars(data, derived_vars_cfg)
     data = preprocess_data(data, training_features, feature_transforms, constraint_var)
+
+    if args.infer:
+        logging.info("Skipping training. Running inference only...")
+        run_inference(args, cfg, flavor, raw_sig_data, raw_bkg_data, training_features, feature_transforms, constraint_var, derived_vars_cfg)
+        return
 
     logging.info("Creating data loaders...")
     train_loader, val_loader = make_dataloaders(
@@ -460,14 +799,15 @@ def main():
         learning_rate=cfg.get("learning_rate", 1e-3),
         bce_weight=cfg.get("bce_weight", 1.0),
         disco_lambda=cfg.get("disco_lambda", 0.0),
-        closure_lambda=cfg.get("closure_lambda", 0.0),
-        closure_n_events_min=cfg.get("closure_n_events_min", 10),
-        closure_symmetrize=cfg.get("closure_symmetrize", True),
         flavor=flavor,
         use_batchnorm=cfg.get("use_batchnorm", True),
         dropout=cfg.get("dropout", 0.0),
         weight_decay=cfg.get("weight_decay", 1e-2),
         label_smoothing=cfg.get("label_smoothing", 0.0),
+        use_lr_scheduler=cfg.get("use_lr_scheduler", True),
+        lr_scheduler_patience=cfg.get("lr_scheduler_patience", 40),
+        lr_scheduler_factor=cfg.get("lr_scheduler_factor", 0.5),
+        lr_scheduler_min_lr=cfg.get("lr_scheduler_min_lr", 1e-6),
     )
 
     output_dir = cfg.get("output", "simple_abcdisco_output")
@@ -478,11 +818,18 @@ def main():
         val_loader=val_loader,
         output_dir=output_dir,
         max_epochs=cfg.get("n_epochs", 100),
+        flavor=flavor,
         devices=cfg.get("devices", [0]),
-        check_val_every_n_epoch=cfg.get("check_val_every_n_epoch", 5),
+        check_val_every_n_epoch=cfg.get("check_val_every_n_epoch", 1),
+        early_stopping_patience=cfg.get("early_stopping_patience", 40),
+        early_stopping_min_delta=cfg.get("early_stopping_min_delta", 1e-4),
     )
 
     logging.info("Training finished.")
+
+    logging.info("Running inference...")
+    run_inference(args, cfg, flavor, raw_sig_data, raw_bkg_data, training_features, feature_transforms, constraint_var, derived_vars_cfg)
+    logging.info("Inference finished.")
 
 if __name__ == "__main__":
     main()
