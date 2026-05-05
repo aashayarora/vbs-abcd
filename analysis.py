@@ -22,18 +22,20 @@ def threshold_yields_2d_from_idx(d_idx, v_idx, w, n_dnn, n_vbs):
     return H[::-1, ::-1].cumsum(axis=0).cumsum(axis=1)[::-1, ::-1]
 
 def optimize_cuts(df_sig, df_bkg, 
-                  var1_col="boosted_h_candidate_score", var2_col="boosted_v_candidate_score", 
+                  var1_col="boosted_h_candidate_score", var2_col="boosted_v_candidate_score", var3_col="var3_score",
                   disco1_col="dnn_0_score", disco2_col="dnn_1_score",
-                  cut_var1_list=None, cut_var2_list=None, 
+                  cut_var1_list=None, cut_var2_list=None, cut_var3_list=None,
                   cut_disco1_list=None, cut_disco2_list=None,
                   combine_method="and"):
     """
-    Optimizes 4D cuts to maximize significance.
+    Optimizes 5D cuts to maximize significance.
     """
     if cut_var1_list is None:
         cut_var1_list = np.linspace(0, 1, 21)
     if cut_var2_list is None:
         cut_var2_list = np.linspace(0, 1, 21)
+    if cut_var3_list is None:
+        cut_var3_list = np.linspace(0, 1, 21)
     if cut_disco1_list is None:
         cut_disco1_list = np.linspace(0, 1, 101)
     if cut_disco2_list is None:
@@ -44,12 +46,14 @@ def optimize_cuts(df_sig, df_bkg,
 
     sig_h = df_sig[var1_col].to_numpy()
     sig_v = df_sig[var2_col].to_numpy()
+    sig_3 = df_sig[var3_col].to_numpy()
     sig_d = df_sig[disco1_col].to_numpy()
     sig_j = df_sig[disco2_col].to_numpy()
     sig_w = df_sig["weight"].to_numpy()
 
     bkg_h = df_bkg[var1_col].to_numpy()
     bkg_v = df_bkg[var2_col].to_numpy()
+    bkg_3 = df_bkg[var3_col].to_numpy()
     bkg_d = df_bkg[disco1_col].to_numpy()
     bkg_j = df_bkg[disco2_col].to_numpy()
     bkg_w = df_bkg["weight"].to_numpy()
@@ -57,8 +61,11 @@ def optimize_cuts(df_sig, df_bkg,
     # Precompute threshold comparisons once
     sig_h_ge = sig_h[:, None] >= cut_var1_list[None, :]
     sig_v_ge = sig_v[:, None] >= cut_var2_list[None, :]
+    sig_3_ge = sig_3[:, None] >= cut_var3_list[None, :]
+    
     bkg_h_ge = bkg_h[:, None] >= cut_var1_list[None, :]
     bkg_v_ge = bkg_v[:, None] >= cut_var2_list[None, :]
+    bkg_3_ge = bkg_3[:, None] >= cut_var3_list[None, :]
 
     sig_d_idx = to_threshold_bin_idx(sig_d, cut_disco1_list)
     sig_j_idx = to_threshold_bin_idx(sig_j, cut_disco2_list)
@@ -76,45 +83,48 @@ def optimize_cuts(df_sig, df_bkg,
         bkg_mask_h = bkg_h_ge[:, i]
 
         for j, cut_var2 in enumerate(cut_var2_list):
-            if combine_method == "and":
-                sig_mask = (sig_mask_h & sig_v_ge[:, j]) & sig_valid
-                bkg_mask = (bkg_mask_h & bkg_v_ge[:, j]) & bkg_valid
-            elif combine_method == "or":
-                sig_mask = (sig_mask_h | sig_v_ge[:, j]) & sig_valid
-                bkg_mask = (bkg_mask_h | bkg_v_ge[:, j]) & bkg_valid
-            else:
-                raise ValueError("combine_method must be 'and' or 'or'")
+            sig_mask_hv = sig_mask_h & sig_v_ge[:, j] if combine_method == "and" else sig_mask_h | sig_v_ge[:, j]
+            bkg_mask_hv = bkg_mask_h & bkg_v_ge[:, j] if combine_method == "and" else bkg_mask_h | bkg_v_ge[:, j]
 
-            if not sig_mask.any() and not bkg_mask.any():
-                continue
+            for k, cut_var3 in enumerate(cut_var3_list):
+                if combine_method == "and":
+                    sig_mask = (sig_mask_hv & sig_3_ge[:, k]) & sig_valid
+                    bkg_mask = (bkg_mask_hv & bkg_3_ge[:, k]) & bkg_valid
+                elif combine_method == "or":
+                    sig_mask = (sig_mask_hv | sig_3_ge[:, k]) & sig_valid
+                    bkg_mask = (bkg_mask_hv | bkg_3_ge[:, k]) & bkg_valid
+                else:
+                    raise ValueError("combine_method must be 'and' or 'or'")
 
-            Y_sig = threshold_yields_2d_from_idx(
-                sig_d_idx[sig_mask], sig_j_idx[sig_mask], sig_w[sig_mask], n_dnn, n_vbs
-            )
-            Y_bkg = threshold_yields_2d_from_idx(
-                bkg_d_idx[bkg_mask], bkg_j_idx[bkg_mask], bkg_w[bkg_mask], n_dnn, n_vbs
-            )
+                if not sig_mask.any() and not bkg_mask.any():
+                    continue
 
-            s_over_b = np.divide(Y_sig, Y_bkg, out=np.zeros_like(Y_sig), where=Y_bkg > 0)
-            term = np.where(
-                Y_bkg > 0,
-                (Y_sig + Y_bkg) * np.log1p(s_over_b) - Y_sig,
-                0.0,
-            )
-            S = np.sqrt(np.maximum(2.0 * term, 0.0))
+                Y_sig = threshold_yields_2d_from_idx(
+                    sig_d_idx[sig_mask], sig_j_idx[sig_mask], sig_w[sig_mask], n_dnn, n_vbs
+                )
+                Y_bkg = threshold_yields_2d_from_idx(
+                    bkg_d_idx[bkg_mask], bkg_j_idx[bkg_mask], bkg_w[bkg_mask], n_dnn, n_vbs
+                )
 
-            idx = np.unravel_index(np.argmax(S), S.shape)
-            current_significance = S[idx]
-            if current_significance > best_significance:
-                best_significance = current_significance
-                best_tuple = (cut_var1, cut_var2, cut_disco1_list[idx[0]], cut_disco2_list[idx[1]])
+                s_over_b = np.divide(Y_sig, Y_bkg, out=np.zeros_like(Y_sig), where=Y_bkg > 0)
+                term = np.where(
+                    Y_bkg > 0,
+                    (Y_sig + Y_bkg) * np.log1p(s_over_b) - Y_sig,
+                    0.0,
+                )
+                S = np.sqrt(np.maximum(2.0 * term, 0.0))
+
+                idx = np.unravel_index(np.argmax(S), S.shape)
+                current_significance = S[idx]
+                if current_significance > best_significance:
+                    best_significance = current_significance
+                    best_tuple = (cut_var1, cut_var2, cut_var3, cut_disco1_list[idx[0]], cut_disco2_list[idx[1]])
 
     if best_tuple is None:
         # Default or fallback if none is found
-        return -np.inf, (None, None, None, None)
+        return -np.inf, (None, None, None, None, None)
 
     return best_significance, best_tuple
-
 
 def get_ABCD_regions(df, cut_var1, cut_var2, cut_disco1, cut_disco2, 
                      var1_col="boosted_h_candidate_score", var2_col="boosted_v_candidate_score", 
