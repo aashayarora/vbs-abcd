@@ -630,12 +630,16 @@ def _plot_score_densities(data, flavor, output_path):
     plt.close()
 
 
-def run_inference(args, cfg, flavor, sig_data, bkg_data, training_features, feature_transforms, constraint_var, derived_vars_cfg):
+def run_inference(args, cfg, flavor, sig_data, bkg_data, training_features, feature_transforms, constraint_var, derived_vars_cfg, is_data=False, inference_data=None):
     logging.info("Starting inference steps...")
     checkpoint_path = Path(args.checkpoint) if args.checkpoint else _latest_checkpoint_from_config(cfg, flavor=flavor)
     logging.info("Using checkpoint: %s", checkpoint_path)
 
-    full_inference_data = _concat_sig_bkg(sig_data, bkg_data)
+    if is_data:
+        full_inference_data = inference_data
+    else:
+        full_inference_data = _concat_sig_bkg(sig_data, bkg_data)
+        
     full_inference_data = apply_derived_vars(full_inference_data, derived_vars_cfg)
 
     logging.info("Preprocessing inference features...")
@@ -666,7 +670,11 @@ def run_inference(args, cfg, flavor, sig_data, bkg_data, training_features, feat
         full_inference_data["dnn_0_score"] = score_0
         full_inference_data["dnn_1_score"] = score_1
 
-    default_out = _inference_output_dir_from_checkpoint(checkpoint_path) / f"predictions_{flavor}.csv"
+    if is_data:
+        default_out = _inference_output_dir_from_checkpoint(checkpoint_path) / f"predictions_{flavor}_data.csv"
+    else:
+        default_out = _inference_output_dir_from_checkpoint(checkpoint_path) / f"predictions_{flavor}.csv"
+
     output_csv = Path(args.output_csv) if args.output_csv else default_out
     output_csv.parent.mkdir(parents=True, exist_ok=True)
 
@@ -674,24 +682,22 @@ def run_inference(args, cfg, flavor, sig_data, bkg_data, training_features, feat
     _write_csv_numpy(full_inference_data, output_csv)
     logging.info("Done. Wrote %d rows.", _data_length(full_inference_data))
 
-    roc_path = output_csv.with_name(f"{output_csv.stem}_roc.png")
-    density_path = output_csv.with_name(f"{output_csv.stem}_score_density.png")
-    _plot_roc_curves(full_inference_data, flavor=flavor, output_path=roc_path)
-    _plot_score_densities(full_inference_data, flavor=flavor, output_path=density_path)
-    logging.info("Saved ROC plot to %s", roc_path)
-    logging.info("Saved score density plot to %s", density_path)
+    if not is_data:
+        roc_path = output_csv.with_name(f"{output_csv.stem}_roc.png")
+        density_path = output_csv.with_name(f"{output_csv.stem}_score_density.png")
+        _plot_roc_curves(full_inference_data, flavor=flavor, output_path=roc_path)
+        _plot_score_densities(full_inference_data, flavor=flavor, output_path=density_path)
+        logging.info("Saved ROC plot to %s", roc_path)
+        logging.info("Saved score density plot to %s", density_path)
 
 
 def main():
     parser = ArgumentParser()
     parser.add_argument("--config", required=True, help="Path to YAML config")
-    parser.add_argument("--flavor", choices=["single", "double"], default=None, help="Training flavor: single (one output) or double (two outputs)",)
+    parser.add_argument("--flavor", choices=["single", "double"], default=None, help="Training flavor: single (one output) or double (two outputs)")
+    parser.add_argument("--data", action="store_true", help="Run inference data (without training) using the latest checkpoint from config")
     parser.add_argument("--infer", action="store_true", help="Skip training and run inference only")
-    parser.add_argument(
-        "--checkpoint",
-        default=None,
-        help="Path to model checkpoint (.ckpt) for inference. If omitted, auto-picks newest checkpoint.",
-    )
+    parser.add_argument("--checkpoint", default=None, help="Path to model checkpoint (.ckpt) for inference. If omitted, auto-picks newest checkpoint.")
     parser.add_argument("--output-csv", default=None, help="Output CSV path")
     args = parser.parse_args()
 
@@ -743,6 +749,31 @@ def main():
     bkg_paths = resolve_paths(bkg_base, cfg["bkg_path"])
     io_workers = int(cfg.get("io_workers", min(8, os.cpu_count() or 1)))
     logging.info("Using io_workers=%d for ROOT loading", io_workers)
+
+    if args.data:
+        if not args.infer:
+            parser.error("--data can only be used with --infer")
+        
+        data_base = cfg.get("data_base_path", cfg.get("input_base_path", ""))
+        if "data_path" not in cfg:
+            parser.error("Config must contain 'data_path' when using --data")
+
+        data_paths = resolve_paths(data_base, cfg["data_path"])
+        logging.info("Loading real data...")
+        real_data = load_data(data_paths, load_features, extra_vars, num_workers=io_workers)
+        
+        logging.info("Data samples: %d", _data_length(real_data))
+        if cfg.get("preselection"):
+            data_mask = _evaluate_preselection_mask(real_data, cfg["preselection"])
+            real_data = _apply_mask(real_data, data_mask)
+        logging.info(
+            "After preselection - Data samples: %d",
+            _data_length(real_data),
+        )
+
+        logging.info("Skipping training. Running inference on data only...")
+        run_inference(args, cfg, flavor, None, None, training_features, feature_transforms, constraint_var, derived_vars_cfg, is_data=True, inference_data=real_data)
+        return
 
     logging.info("Loading signal data...")
     sig_data = load_data(sig_paths, load_features, extra_vars, num_workers=io_workers)

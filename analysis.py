@@ -22,7 +22,7 @@ def threshold_yields_2d_from_idx(d_idx, v_idx, w, n_dnn, n_vbs):
     return H[::-1, ::-1].cumsum(axis=0).cumsum(axis=1)[::-1, ::-1]
 
 def optimize_cuts(df_sig, df_bkg, 
-                  var1_col="boosted_h_candidate_score", var2_col="boosted_v_candidate_score", var3_col="var3_score",
+                  var1_col="boosted_h_candidate_score", var2_col="boosted_v_candidate_score", var3_col=None,
                   disco1_col="dnn_0_score", disco2_col="dnn_1_score",
                   cut_var1_list=None, cut_var2_list=None, cut_var3_list=None,
                   cut_disco1_list=None, cut_disco2_list=None,
@@ -35,7 +35,10 @@ def optimize_cuts(df_sig, df_bkg,
     if cut_var2_list is None:
         cut_var2_list = np.linspace(0, 1, 21)
     if cut_var3_list is None:
-        cut_var3_list = np.linspace(0, 1, 21)
+        if var3_col is not None:
+            cut_var3_list = np.linspace(0, 1, 21)
+        else:
+            cut_var3_list = [None]
     if cut_disco1_list is None:
         cut_disco1_list = np.linspace(0, 1, 101)
     if cut_disco2_list is None:
@@ -46,14 +49,16 @@ def optimize_cuts(df_sig, df_bkg,
 
     sig_h = df_sig[var1_col].to_numpy()
     sig_v = df_sig[var2_col].to_numpy()
-    sig_3 = df_sig[var3_col].to_numpy()
+    if var3_col is not None:
+        sig_3 = df_sig[var3_col].to_numpy()
     sig_d = df_sig[disco1_col].to_numpy()
     sig_j = df_sig[disco2_col].to_numpy()
     sig_w = df_sig["weight"].to_numpy()
 
     bkg_h = df_bkg[var1_col].to_numpy()
     bkg_v = df_bkg[var2_col].to_numpy()
-    bkg_3 = df_bkg[var3_col].to_numpy()
+    if var3_col is not None:
+        bkg_3 = df_bkg[var3_col].to_numpy()
     bkg_d = df_bkg[disco1_col].to_numpy()
     bkg_j = df_bkg[disco2_col].to_numpy()
     bkg_w = df_bkg["weight"].to_numpy()
@@ -61,11 +66,13 @@ def optimize_cuts(df_sig, df_bkg,
     # Precompute threshold comparisons once
     sig_h_ge = sig_h[:, None] >= cut_var1_list[None, :]
     sig_v_ge = sig_v[:, None] >= cut_var2_list[None, :]
-    sig_3_ge = sig_3[:, None] >= cut_var3_list[None, :]
+    if var3_col is not None:
+        sig_3_ge = sig_3[:, None] >= cut_var3_list[None, :]
     
     bkg_h_ge = bkg_h[:, None] >= cut_var1_list[None, :]
     bkg_v_ge = bkg_v[:, None] >= cut_var2_list[None, :]
-    bkg_3_ge = bkg_3[:, None] >= cut_var3_list[None, :]
+    if var3_col is not None:
+        bkg_3_ge = bkg_3[:, None] >= cut_var3_list[None, :]
 
     sig_d_idx = to_threshold_bin_idx(sig_d, cut_disco1_list)
     sig_j_idx = to_threshold_bin_idx(sig_j, cut_disco2_list)
@@ -87,14 +94,18 @@ def optimize_cuts(df_sig, df_bkg,
             bkg_mask_hv = bkg_mask_h & bkg_v_ge[:, j] if combine_method == "and" else bkg_mask_h | bkg_v_ge[:, j]
 
             for k, cut_var3 in enumerate(cut_var3_list):
-                if combine_method == "and":
-                    sig_mask = (sig_mask_hv & sig_3_ge[:, k]) & sig_valid
-                    bkg_mask = (bkg_mask_hv & bkg_3_ge[:, k]) & bkg_valid
-                elif combine_method == "or":
-                    sig_mask = (sig_mask_hv | sig_3_ge[:, k]) & sig_valid
-                    bkg_mask = (bkg_mask_hv | bkg_3_ge[:, k]) & bkg_valid
+                if var3_col is not None:
+                    if combine_method == "and":
+                        sig_mask = (sig_mask_hv & sig_3_ge[:, k]) & sig_valid
+                        bkg_mask = (bkg_mask_hv & bkg_3_ge[:, k]) & bkg_valid
+                    elif combine_method == "or":
+                        sig_mask = (sig_mask_hv | sig_3_ge[:, k]) & sig_valid
+                        bkg_mask = (bkg_mask_hv | bkg_3_ge[:, k]) & bkg_valid
+                    else:
+                        raise ValueError("combine_method must be 'and' or 'or'")
                 else:
-                    raise ValueError("combine_method must be 'and' or 'or'")
+                    sig_mask = sig_mask_hv & sig_valid
+                    bkg_mask = bkg_mask_hv & bkg_valid
 
                 if not sig_mask.any() and not bkg_mask.any():
                     continue
