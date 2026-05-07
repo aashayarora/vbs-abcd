@@ -1,22 +1,6 @@
-# simple_abcdisco
+# VBS ABCDNet
 
-A simplified ABCDisco training pipeline with:
-
-- **Binary classifier** trained with BCE
-- **Distance-correlation penalty** directly added to loss
-- **Closure penalty** directly added to loss
-- **No MDMM**
-- **PyTorch Lightning** training + **TensorBoard** logging
-
-## Files
-
-- `model.py`: Lightning module and MLP model, BCE + penalty loss composition
-- `trainer.py`: Lightning trainer setup (checkpointing + TensorBoard logger)
-- `main.py`: config loading, ROOT data IO, preprocessing, dataloader setup, training launch
-
-## Config expectations
-
-This script is compatible with your existing config style (e.g. `config_boosted_run3.yaml`) and reads:
+## Config
 
 - `sig_base_path`, `bkg_base_path`
 - `sig_path`, `bkg_path`
@@ -28,7 +12,7 @@ This script is compatible with your existing config style (e.g. `config_boosted_
 - `preselection` (optional)
 - `learning_rate`, `batch_size`, `n_epochs`, `output`
 
-Optional new keys:
+Optional keys:
 
 - `derived_vars` (default `{}`), for example:
 
@@ -38,6 +22,13 @@ Optional new keys:
 - `auto_include_derived_vars` (default `false`)
 - `auto_include_derived_vars_transform` (default `none`), transform to apply to auto-included derived vars
 
+- `flavor` (default `single`): `single` for classical disco or `double` for double disco
+- `weight_decay` (default `1e-2`)
+- `label_smoothing` (default `0.0`)
+- `use_lr_scheduler` (default `true`)
+- `lr_scheduler_patience` (default `10`)
+- `lr_scheduler_factor` (default `0.5`)
+- `lr_scheduler_min_lr` (default `1e-6`)
 - `architecture` (default `[64, 32, 16]`)
 - `bce_weight` (default `1.0`)
 - `disco_lambda` (default `0.0`)
@@ -49,10 +40,13 @@ Optional new keys:
 
 ## Run
 
-Recommended from the `abcdiscotec` repo root:
-
 ```bash
-python -m simple_abcdisco.main --config config_boosted_run3.yaml
+python3 main.py --config config_boosted_run3.yaml
 ```
 
-Then monitor logs with TensorBoard from the configured output directory.
+Then monitor logs with TensorBoard from the configured output directory. For example:
+
+```bash
+tensorboard --logdir <output_dir>
+```
+(Replace `<output_dir>` with the `output` directory specified in your config, and access `http://localhost:6006` in your browser.)

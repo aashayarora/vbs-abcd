@@ -1,8 +1,10 @@
-sig_base_path: "~/ceph/vbsvvh/preselection/"
-bkg_base_path: "~/ceph/vbsvvh/preselection/"
+sig_base_path: "/ceph/cms/store/user/aaarora/vbsvvh/preselection/"
+bkg_base_path: "/ceph/cms/store/user/aaarora/vbsvvh/preselection/"
+data_base_path: "/ceph/cms/store/user/aaarora/vbsvvh/preselection/"
 
 sig_path: ["*r2*2fj_sig*/*/*.root"]
 bkg_path: ["*r2*2fj_bkg*/*/*.root"]
+data_path: ["*r2*2fj_data*/*/*.root"]
 
 training_features:
   - lepton_pt: log
@@ -21,6 +23,7 @@ training_features:
   - boosted_v_candidate_phi: minmax
   - boosted_v_candidate_mass: log
   - boosted_v_candidate_tau21: none
+  - mlb_min: log
 
 extra_vars:
   - weight
@@ -46,6 +49,6 @@ dropout: 0.2
 weight_decay: 0.01
 label_smoothing: 0.0
 
-devices: [1]
+devices: [0]
 
 output: "2FJ_NEW_RUN2"

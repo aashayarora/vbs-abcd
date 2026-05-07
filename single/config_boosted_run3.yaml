@@ -1,6 +1,6 @@
-sig_base_path: "~/ceph/vbsvvh/preselection/"
-bkg_base_path: "~/ceph/vbsvvh/preselection/"
-data_base_path: "~/ceph/vbsvvh/preselection/"
+sig_base_path: "/ceph/cms/store/user/aaarora/vbsvvh/preselection/"
+bkg_base_path: "/ceph/cms/store/user/aaarora/vbsvvh/preselection/"
+data_base_path: "/ceph/cms/store/user/aaarora/vbsvvh/preselection/"
 
 sig_path: ["*r3*2fj_sig*/*/*.root"]
 bkg_path: ["*r3*2fj_bkg*/*/*.root"]
@@ -23,6 +23,7 @@ training_features:
   - boosted_v_candidate_phi: minmax
   - boosted_v_candidate_mass: log
   - boosted_v_candidate_tau21: none
+  - mlb_min: log
 
 derived_vars: {}
 auto_include_derived_vars: false
